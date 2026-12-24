@@ -1,241 +1,76 @@
-import streamlit as st
-import json
+import os
 import pandas as pd
-import numpy as np
-from pathlib import Path
+import streamlit as st
 import plotly.express as px
-import plotly.graph_objects as go
-
-# Configure page
-st.set_page_config(
-    page_title="Bundesliga Match Intelligence",
-    page_icon="⚽",
-    layout="wide"
-)
-
-RAW_DIR = Path("data/raw")
-
-# 1. LOAD AND PREPROCESS DATA
-@st.cache_data
-def load_data():
-    all_matches = []
-    for filepath in RAW_DIR.glob("*.json"):
-        if "table_" in filepath.name:
-            continue
-        try:
-            league = "1. Bundesliga" if "bl1" in filepath.name else "2. Bundesliga"
-            season = int(filepath.name.split("_")[1].split(".")[0])
-            with open(filepath, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                for match in data:
-                    # Extract match info
-                    match_id = match.get("matchID")
-                    team1 = match.get("team1", {}).get("teamName")
-                    team2 = match.get("team2", {}).get("teamName")
-                    is_finished = match.get("matchIsFinished", False)
-                    
-                    # Result
-                    goals_t1, goals_t2 = None, None
-                    for result in match.get("matchResults", []):
-                        if result.get("resultName") == "Endergebnis":
-                            goals_t1 = result.get("pointsTeam1")
-                            goals_t2 = result.get("pointsTeam2")
-                    
-                    all_matches.append({
-                        "match_id": match_id,
-                        "league": league,
-                        "season": season,
-                        "team1": team1,
-                        "team2": team2,
-                        "goals_t1": goals_t1,
-                        "goals_t2": goals_t2,
-                        "is_finished": is_finished,
-                        "matchday": match.get("group", {}).get("groupOrderID", 1)
-                    })
-        except Exception as e:
-            pass
-    return pd.DataFrame(all_matches)
-
-df_matches = load_data()
-
-# Helper to compute standings
-def compute_standings(df):
-    teams = {} 
-    for _, r in df.iterrows():
-        if not r["is_finished"] or pd.isna(r["goals_t1"]):
-            continue
-        for t in [r["team1"], r["team2"]]:
-            if t not in teams:
-                teams[t] = {"W":0, "D":0, "L":0, "GF":0, "GA":0, "PTS":0, "MP":0}
-        t1, t2 = r["team1"], r["team2"]
-        g1, g2 = int(r["goals_t1"]), int(r["goals_t2"])
-        
-        teams[t1]["MP"] += 1
-        teams[t2]["MP"] += 1
-        teams[t1]["GF"] += g1
-        teams[t1]["GA"] += g2
-        teams[t2]["GF"] += g2
-        teams[t2]["GA"] += g1
-        
-        if g1 > g2:
-            teams[t1]["W"] += 1
-            teams[t1]["PTS"] += 3
-            teams[t2]["L"] += 1
-        elif g2 > g1:
-            teams[t2]["W"] += 1
-            teams[t2]["PTS"] += 3
-            teams[t1]["L"] += 1
-        else:
-            teams[t1]["D"] += 1
-            teams[t1]["PTS"] += 1
-            teams[t2]["D"] += 1
-            teams[t2]["PTS"] += 1
-            
-    res = pd.DataFrame.from_dict(teams, orient="index").reset_index().rename(columns={"index": "Team"})
-    res["GD"] = res["GF"] - res["GA"]
-    return res.sort_values(by=["PTS", "GD", "GF"], ascending=False).reset_index(drop=True)
-
-# Elo Rating Computation
-def compute_elo(df, k_factor=20, base_elo=1500, home_adv=100):
-    ratings = {}
-    history = []
-    sorted_df = df.sort_values(["season", "matchday"])
-    for _, r in sorted_df.iterrows():
-        if not r["is_finished"] or pd.isna(r["goals_t1"]):
-            continue
-        t1, t2 = r["team1"], r["team2"]
-        r1 = ratings.get(t1, base_elo)
-        r2 = ratings.get(t2, base_elo)
-        
-        # Expected scores
-        exp1 = 1 / (1 + 10 ** ((r2 - (r1 + home_adv)) / 400))
-        exp2 = 1 - exp1
-        
-        # Actual scores
-        g1, g2 = int(r["goals_t1"]), int(r["goals_t2"])
-        s1 = 1 if g1 > g2 else (0.5 if g1 == g2 else 0)
-        s2 = 1 - s1
-        
-        # Update
-        new_r1 = r1 + k_factor * (s1 - exp1)
-        new_r2 = r2 + k_factor * (s2 - exp2)
-        
-        ratings[t1] = new_r1
-        ratings[t2] = new_r2
-        history.append({"match_id": r["match_id"], "t1_elo": r1, "t2_elo": r2})
-    return ratings, pd.DataFrame(history)
-
-# Sidebar Navigation
-st.sidebar.title("⚽ Bundesliga Match Intelligence")
-app_mode = st.sidebar.radio("Go to:", ["Overview & Standings", "Home Advantage Analysis", "Elo Ratings", "Season Simulator"])
-
-if app_mode == "Overview & Standings":
-    st.title("📊 League Overview & Standings")
-    col1, col2 = st.columns(2)
-    with col1:
-        sel_league = st.selectbox("League", ["1. Bundesliga", "2. Bundesliga"])
-    with col2:
-        sel_season = st.selectbox("Season", sorted(df_matches["season"].unique(), reverse=True))
-    
-    filtered_matches = df_matches[(df_matches["league"] == sel_league) & (df_matches["season"] == sel_season)]
-    
-    # Display current reconstructed standing table
-    standings = compute_standings(filtered_matches)
-    st.subheader(f"Reconstructed Standings: {sel_league} ({sel_season}/{sel_season+1})")
-    st.dataframe(standings.style.background_gradient(subset=["PTS", "GD"], cmap="Greens"), use_container_width=True)
-
-elif app_mode == "Home Advantage Analysis":
-    st.title("🏠 Home Advantage vs. Empty Stadiums (2020/21)")
-    st.markdown("Answering the crucial question: *How much is home advantage worth, and what happened during Covid (2020/21)?*")
-    
-    # Calculate home win/draw/away rates per season
-    ha_list = []
-    for (league, season), group in df_matches.groupby(["league", "season"]):
-        finished = group[group["is_finished"] & group["goals_t1"].notna()]
-        total = len(finished)
-        if total == 0:
-            continue
-        hw = sum(finished["goals_t1"] > finished["goals_t2"])
-        draws = sum(finished["goals_t1"] == finished["goals_t2"])
-        aw = sum(finished["goals_t1"] < finished["goals_t2"])
-        avg_hg = finished["goals_t1"].mean()
-        avg_ag = finished["goals_t2"].mean()
-        ha_list.append({
-            "League": league, "Season": f"{season}/{season+1}", "Home Win %": hw/total * 100,
-            "Draw %": draws/total * 100, "Away Win %": aw/total * 100,
-            "Avg Home Goals": avg_hg, "Avg Away Goals": avg_ag
-        })
-    df_ha = pd.DataFrame(ha_list)
-    
-    fig = px.bar(df_ha, x="Season", y=["Home Win %", "Draw %", "Away Win %"], 
-                 title="Match Outcomes Over Seasons (Notice drop in 2020/21)", barmode="group")
-    st.plotly_chart(fig, use_container_width=True)
-    
-    # Metric Callouts
-    covid_season = df_ha[df_ha["Season"] == "2020/2021"]
-    normal_seasons = df_ha[df_ha["Season"] != "2020/2021"]
-    
-    st.subheader("Key Insights:")
-    col1, col2 = st.columns(2)
-    col1.metric("Historical Avg Home Win Rate", f"{normal_seasons['Home Win %'].mean():.2f}%")
-    col2.metric("Empty Stadiums (2020/21) Home Win Rate", f"{covid_season['Home Win %'].mean():.2f}%", 
-                delta=f"{(covid_season['Home Win %'].mean() - normal_seasons['Home Win %'].mean()):.2f}%")
-
-elif app_mode == "Elo Ratings":
-    st.title("📈 Team Strength (Elo Ratings)")
-    ratings, hist = compute_elo(df_matches)
-    df_elo = pd.DataFrame(list(ratings.items()), columns=["Team", "Elo Rating"]).sort_values(by="Elo Rating", ascending=False)
-    
-    st.subheader("Top 15 Strongest Teams (Latest Calculated Elo)")
-    st.dataframe(df_elo.head(15), use_container_width=True)
-    
-    fig = px.bar(df_elo.head(20), x="Elo Rating", y="Team", orientation='h', color='Elo Rating',
-                 title="Top 20 Teams Ranked by Current Elo")
-    st.plotly_chart(fig, use_container_width=True)
-
-elif app_mode == "Season Simulator":
-    st.title("🎲 Season Monte Carlo Simulator")
-    st.markdown("Simulates remaining/upcoming matchday outcomes using probabilities derived from current team Elo ratings.")
-    
-    sel_league = st.selectbox("League to Simulate", ["1. Bundesliga", "2. Bundesliga"])
-    sim_runs = st.slider("Number of Monte Carlo Simulations", 10, 200, 50)
-    
-    # Run simulation button
-    if st.button("Run Simulation"):
-        ratings, _ = compute_elo(df_matches)
-        league_matches = df_matches[df_matches["league"] == sel_league]
-        latest_season = league_matches["season"].max()
-        season_matches = league_matches[league_matches["season"] == latest_season]
-        
-        # Prepare tables
-        sim_results = []
-        for sim in range(sim_runs):
-            simulated_games = []
-            for _, r in season_matches.iterrows():
-                if r["is_finished"] and not pd.isna(r["goals_t1"]):
-                    simulated_games.append(r)
-                else:
-                    # Predict based on Elo
-                    e1 = ratings.get(r["team1"], 1500)
-                    e2 = ratings.get(r["team2"], 1500)
-                    p1 = 1 / (1 + 10 ** ((e2 - (e1 + 100)) / 400)) # Simple win probability
-                    p2 = 1 - p1
-                    
-                    outcome = np.random.choice(["H", "A"], p=[p1, p2])
-                    g1, g2 = (2, 1) if outcome == "H" else (1, 2)
-                    
-                    sim_row = r.copy()
-                    sim_row["goals_t1"] = g1
-                    sim_row["goals_t2"] = g2
-                    sim_row["is_finished"] = True
-                    simulated_games.append(sim_row)
-                    
-            df_sim = pd.DataFrame(simulated_games)
-            stand = compute_standings(df_sim)
-            for rank, row in stand.iterrows():
-                sim_results.append({"Team": row["Team"], "Rank": rank + 1, "PTS": row["PTS"]})
-                
-        df_sim_results = pd.DataFrame(sim_results)
-        prob_table = df_sim_results.groupby("Team")["Rank"].value_counts(normalize=True).unstack(fill_value=0) * 100
-        st.subheader("Simulation Outcome Probabilities (% Chance of finishing in each position)")
-        st.dataframe(prob_table.style.background_gradient(cmap="Oranges"), use_container_width=True)
+from sqlalchemy import create_engine,text
+from dotenv import load_dotenv
+from src.model import poisson_probs,brier
+load_dotenv()
+st.set_page_config(page_title='Bundesliga Intelligence',page_icon='⚽',layout='wide')
+st.title('⚽ Bundesliga Match Intelligence')
+@st.cache_resource
+def engine():return create_engine(os.environ['DATABASE_URL'])
+@st.cache_data(ttl=300)
+def query(sql,params=None):return pd.read_sql(text(sql),engine(),params=params or {})
+try:
+    opts=query('SELECT DISTINCT league,season FROM fact_match ORDER BY league,season DESC')
+except Exception as exc:
+    st.error(f'Database unavailable. Run the pipeline first. Details: {exc}');st.stop()
+if opts.empty:st.warning('No matches loaded');st.stop()
+league=st.sidebar.selectbox('League',sorted(opts.league.unique()))
+seasons=sorted(opts.loc[opts.league==league,'season'].unique(),reverse=True)
+season=int(st.sidebar.selectbox('Season start year',seasons))
+page=st.sidebar.radio('Page',['Overview','Time Machine','Team Profile','Match Predictor','Title Race','Home Advantage','Model Report','Data Health'])
+base=query("""SELECT m.*,h.team_name home_name,a.team_name away_name FROM fact_match m JOIN dim_team h ON h.team_id=m.home_id JOIN dim_team a ON a.team_id=m.away_id WHERE league=:l AND season=:s ORDER BY matchday,kickoff""",{'l':league,'s':season})
+finished=base[base.finished & base.home_goals.notna() & base.away_goals.notna()].copy()
+if page=='Overview':
+    c1,c2,c3=st.columns(3);c1.metric('Fixtures',len(base));c2.metric('Finished',len(finished));c3.metric('Goals',int((finished.home_goals+finished.away_goals).sum()))
+    st.dataframe(base[['matchday','home_name','away_name','home_goals','away_goals','finished']],use_container_width=True)
+elif page=='Time Machine':
+    day=st.slider('Through matchday',1,34,34)
+    games=finished[finished.matchday<=day];records={}
+    for m in games.itertuples():
+        for tid,name,gf,ga in [(m.home_id,m.home_name,m.home_goals,m.away_goals),(m.away_id,m.away_name,m.away_goals,m.home_goals)]:
+            r=records.setdefault(tid,{'Team':name,'P':0,'W':0,'D':0,'L':0,'GF':0,'GA':0,'Pts':0})
+            r['P']+=1;r['GF']+=gf;r['GA']+=ga;r['W']+=int(gf>ga);r['D']+=int(gf==ga);r['L']+=int(gf<ga);r['Pts']+=3 if gf>ga else 1 if gf==ga else 0
+    table=pd.DataFrame(records.values())
+    if not table.empty:
+        table['GD']=table.GF-table.GA;st.dataframe(table.sort_values(['Pts','GD','GF'],ascending=False).reset_index(drop=True),use_container_width=True)
+elif page=='Team Profile':
+    names=pd.concat([base[['home_id','home_name']].rename(columns={'home_id':'id','home_name':'name'}),base[['away_id','away_name']].rename(columns={'away_id':'id','away_name':'name'})]).drop_duplicates()
+    if not names.empty:
+        name=st.selectbox('Team',names.name.tolist());tid=int(names.loc[names.name==name,'id'].iloc[0]);history=query("""SELECT m.kickoff,e.rating_after,m.season FROM elo_rating e JOIN fact_match m ON m.match_id=e.match_id WHERE e.team_id=:id ORDER BY m.kickoff""",{'id':tid})
+        if not history.empty:st.plotly_chart(px.line(history,x='kickoff',y='rating_after',title='Historical Elo rating'),use_container_width=True)
+        st.dataframe(base[(base.home_id==tid)|(base.away_id==tid)].tail(10),use_container_width=True)
+elif page=='Match Predictor':
+    teams=pd.concat([base[['home_id','home_name']].rename(columns={'home_id':'id','home_name':'name'}),base[['away_id','away_name']].rename(columns={'away_id':'id','away_name':'name'})]).drop_duplicates()
+    if len(teams)<2:st.info('Not enough teams')
+    else:
+        h=st.selectbox('Home team',teams.name.tolist());a=st.selectbox('Away team',[x for x in teams.name if x!=h]);hid=int(teams.loc[teams.name==h,'id'].iloc[0]);aid=int(teams.loc[teams.name==a,'id'].iloc[0])
+        r=query('SELECT team_id,rating_after FROM elo_rating ORDER BY match_id')
+        latest=r.drop_duplicates('team_id',keep='last').set_index('team_id').rating_after if not r.empty else pd.Series(dtype=float)
+        ph,pd,pa,lh,la,grid=poisson_probs(float(latest.get(hid,1500)),float(latest.get(aid,1500)))
+        c1,c2,c3=st.columns(3);c1.metric('Home win',f'{ph:.1%}');c2.metric('Draw',f'{pd:.1%}');c3.metric('Away win',f'{pa:.1%}')
+        st.caption(f'Expected goals: {lh:.2f} vs {la:.2f}. Heuristic Poisson model, not calibrated.')
+        st.plotly_chart(px.imshow(grid[:7,:7],labels={'x':'Away goals','y':'Home goals','color':'Probability'},title='Scoreline probability'),use_container_width=True)
+elif page=='Title Race':
+    sim=query("""SELECT t.team_name,s.* FROM sim_results s JOIN dim_team t ON t.team_id=s.team_id WHERE league=:l AND season=:s ORDER BY p_title DESC""",{'l':league,'s':season})
+    if sim.empty:st.info('Run pipeline to generate simulations')
+    else:
+        st.caption('Simulation uses available results and approximate Poisson parameters. Historical snapshots are not stored.')
+        st.dataframe(sim[['team_name','expected_points','p_title','p_top4','p_relegation','n_sims']],use_container_width=True)
+        st.plotly_chart(px.bar(sim.head(12),x='team_name',y='p_title',title='Title probabilities'),use_container_width=True)
+elif page=='Home Advantage':
+    hist=query("""SELECT season,AVG(CASE WHEN home_goals>away_goals THEN 1.0 ELSE 0 END) home_win_rate,COUNT(*) matches FROM fact_match WHERE league=:l AND finished AND home_goals IS NOT NULL GROUP BY season ORDER BY season""",{'l':league})
+    st.plotly_chart(px.line(hist,x='season',y='home_win_rate',markers=True,title='Home win rate by season'),use_container_width=True)
+    st.caption('Attendance NULL means unknown, not necessarily an empty stadium.')
+elif page=='Model Report':
+    test=query("""SELECT p.*,m.home_goals,m.away_goals FROM model_predictions p JOIN fact_match m ON m.match_id=p.match_id WHERE p.split='test' AND m.finished""")
+    if test.empty:st.info('No test predictions yet')
+    else:
+        outcome=test.apply(lambda x:0 if x.home_goals>x.away_goals else 1 if x.home_goals==x.away_goals else 2,axis=1)
+        st.metric('Test multiclass Brier score',f'{brier(test[["p_home","p_draw","p_away"]].to_numpy(),outcome.to_numpy()):.4f}')
+        st.caption('2019 onward held out chronologically; model parameters are illustrative defaults, not optimized.')
+elif page=='Data Health':
+    st.subheader('Recent pipeline runs');st.dataframe(query('SELECT * FROM etl_run_log ORDER BY run_id DESC LIMIT 20'),use_container_width=True)
+    st.subheader('Data quality checks');st.dataframe(query('SELECT * FROM dq_results ORDER BY check_id DESC LIMIT 50'),use_container_width=True)
