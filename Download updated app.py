@@ -9,13 +9,34 @@ load_dotenv()
 st.set_page_config(page_title='Bundesliga Intelligence',page_icon='⚽',layout='wide')
 st.title('⚽ Bundesliga Match Intelligence')
 @st.cache_resource
-def engine():return create_engine(os.environ['DATABASE_URL'])
+def engine():
+    """Read the connection from local .env or Streamlit Cloud Secrets."""
+    database_url = os.getenv("DATABASE_URL")
+    if not database_url:
+        try:
+            database_url = st.secrets.get("DATABASE_URL")
+        except (FileNotFoundError, KeyError):
+            database_url = None
+    if not database_url:
+        st.error("Database configuration missing: DATABASE_URL")
+        st.info("In Streamlit Cloud, open App settings > Secrets and add: "
+                'DATABASE_URL = "postgresql+psycopg2://USER:PASSWORD@HOST:5432/DB"')
+        st.stop()
+    if "localhost" in database_url or "127.0.0.1" in database_url:
+        st.warning("This database URL uses localhost. Streamlit Cloud needs "
+                   "a remotely reachable PostgreSQL database, not your laptop's localhost.")
+    return create_engine(database_url, pool_pre_ping=True)
+
 @st.cache_data(ttl=300)
 def query(sql,params=None):return pd.read_sql(text(sql),engine(),params=params or {})
 try:
     opts=query('SELECT DISTINCT league,season FROM fact_match ORDER BY league,season DESC')
 except Exception as exc:
-    st.error(f'Database unavailable. Run the pipeline first. Details: {exc}');st.stop()
+    st.error("Could not connect to PostgreSQL or read the required tables.")
+    st.caption(f"Technical details: {type(exc).__name__}: {exc}")
+    st.info("Check Streamlit Cloud Secrets, the remote database connection, and "
+            "whether you ran the pipeline against that same database.")
+    st.stop()
 if opts.empty:st.warning('No matches loaded');st.stop()
 league=st.sidebar.selectbox('League',sorted(opts.league.unique()))
 seasons=sorted(opts.loc[opts.league==league,'season'].unique(),reverse=True)
