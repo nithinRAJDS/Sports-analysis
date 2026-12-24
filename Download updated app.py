@@ -14,13 +14,13 @@ def engine():
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
         try:
-            database_url = st.secrets.get("DATABASE_URL")
+            database_url = st.secrets.get("https://api.openligadb.de/getmatchdata/bl1/2024")
         except (FileNotFoundError, KeyError):
             database_url = None
     if not database_url:
         st.error("Database configuration missing: DATABASE_URL")
         st.info("In Streamlit Cloud, open App settings > Secrets and add: "
-                'DATABASE_URL = "postgresql+psycopg2://USER:PASSWORD@HOST:5432/DB"')
+                'DATABASE_URL = "https://api.openligadb.de/getmatchdata/bl1/2024"')
         st.stop()
     if "localhost" in database_url or "127.0.0.1" in database_url:
         st.warning("This database URL uses localhost. Streamlit Cloud needs "
